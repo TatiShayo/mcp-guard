@@ -72,8 +72,8 @@ func (h handler) verify(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) approve(w http.ResponseWriter, r *http.Request) {
-	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if h.AdminToken == "" || subtle.ConstantTimeCompare([]byte(got), []byte(h.AdminToken)) != 1 {
+	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || h.AdminToken == "" || subtle.ConstantTimeCompare([]byte(got), []byte(h.AdminToken)) != 1 {
 		h.finish(w, r, http.StatusForbidden, "mcp_tool_approve", "unauthorized", policy.Decision{
 			RuleID: "MCP-010", Severity: "high", Framework: "LLM03:2026",
 			Reason: "approval requires the admin token",

@@ -15,7 +15,7 @@ var (
 	embeddedURLRe = regexp.MustCompile("(?i)\\b[a-z][a-z0-9+.\\-]*://[^\\s\"'<>`|;]+")
 	looseSchemeRe = regexp.MustCompile(`(?i)^(https?|wss?|ftp):/*`)
 	// Key patterns run on keyName, so targetUrl and base_url look alike.
-	urlKeyRe   = regexp.MustCompile(`^(url|uri|endpoint|host|hostname|href|link|webhook|callback|target|address|baseurl|server)(s|es)?$|[_-](url|uri|host)s?$`)
+	urlKeyRe   = regexp.MustCompile(`^(url|uri|endpoint|host|hostname|href|link|webhook|callback|target|address|baseurl|server)(s|es)?$|[_-](url|uri|host|hostname|endpoint|href|link|webhook|callback|address|server)s?$`)
 	hostKeyRe  = regexp.MustCompile(`(^|[_-])(url|uri|host|hostname|endpoint)s?$`)
 	cmdKeyRe   = regexp.MustCompile(`(?i)^(cmd|command|script|shell|args|argv|arguments|exec|program)$`)
 	camelRe    = regexp.MustCompile(`([a-z0-9])([A-Z])`)
@@ -34,6 +34,10 @@ var reservedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("240.0.0.0/4"),
 	netip.MustParsePrefix("::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"), // local-use NAT64
+	netip.MustParsePrefix("100::/64"),       // discard-only
+	netip.MustParsePrefix("2001::/32"),      // Teredo
+	netip.MustParsePrefix("2001:db8::/32"),  // documentation
 	netip.MustParsePrefix("2002::/16"),
 	netip.MustParsePrefix("fec0::/10"),
 }

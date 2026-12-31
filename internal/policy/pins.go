@@ -239,6 +239,8 @@ func (p *PinStore) VerifyOrPin(serverID string, tool ToolDefinition, quarantineN
 	switch {
 	case approved && existing.hash != hash:
 		return *block("MCP-003", "critical", fwRugPull, "RUG PULL DETECTED: tool %q definition changed (pinned %.12s, got %.12s)", tool.Name, existing.hash, hash)
+	case approved && existing.tainted:
+		return *block("MCP-003", "critical", fwRugPull, "tool %q is tainted after a previous change; re-approve it", tool.Name)
 	case approved:
 		return Decision{Allowed: true, RuleID: "MCP-OK", Reason: "hash verified", Severity: "info"}
 	case quarantineNew:
