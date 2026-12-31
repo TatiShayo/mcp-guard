@@ -1,33 +1,40 @@
+// Command mcp-guard runs the MCP and A2UI firewall.
 package main
 
 import (
-	"encoding/json"
+	"context"
 	"flag"
-	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/TatiShayo/mcp-guard/internal/a2ui"
 	"github.com/TatiShayo/mcp-guard/internal/audit"
 	"github.com/TatiShayo/mcp-guard/internal/policy"
+	"github.com/TatiShayo/mcp-guard/internal/server"
 )
 
-type toolCallReq struct {
-	ServerID string         `json:"server_id"`
-	ToolName string         `json:"tool_name"`
-	Args     map[string]any `json:"args"`
-}
+// list is a repeatable string flag.
+type list []string
 
-type toolVerifyReq struct {
-	ServerID string                `json:"server_id"`
-	Tool     policy.ToolDefinition `json:"tool"`
-}
+func (l *list) String() string     { return strings.Join(*l, ",") }
+func (l *list) Set(v string) error { *l = append(*l, v); return nil }
 
 func main() {
-	addr := flag.String("addr", ":8090", "listen address")
-	logPath := flag.String("audit-log", "", "optional JSONL audit log file path (defaults to stdout)")
+	var allowTools, denyTools, allowPaths list
+	addr := flag.String("addr", "127.0.0.1:8090", "listen address")
+	logPath := flag.String("audit-log", "", "JSONL audit log file path (defaults to stdout)")
+	pinPath := flag.String("pins", "", "file that persists approved tool hashes (default: memory only)")
+	requirePinned := flag.Bool("require-pinned", false, "block calls to tools that were never approved")
+	resolveDNS := flag.Bool("resolve-dns", true, "block URLs whose hostname resolves to an internal address")
+	flag.Var(&allowTools, "allow-tool", "permit only this tool (repeatable)")
+	flag.Var(&denyTools, "deny-tool", "always block this tool (repeatable)")
+	flag.Var(&allowPaths, "allow-path", "allowed path prefix (repeatable; default /workspace and ./)")
 	flag.Parse()
 
 	var logWriter io.Writer = os.Stdout
@@ -41,57 +48,49 @@ func main() {
 	}
 
 	cfg := policy.DefaultPolicy()
-	pins := policy.NewPinStore()
-	catalog := a2ui.DefaultCatalog()
-	logger := audit.NewLogger(logWriter)
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok","service":"mcp-guard"}`))
-	})
-
-	mux.HandleFunc("/mcp/verify-tool", func(w http.ResponseWriter, r *http.Request) {
-		var req toolVerifyReq
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-			http.Error(w, "invalid json", http.StatusBadRequest)
-			return
-		}
-		d := pins.VerifyOrPin(req.ServerID, req.Tool, cfg.QuarantineNewServer)
-		_ = logger.Emit("mcp_tool_verify", req.ServerID+":"+req.Tool.Name, d)
-		writeDecision(w, d)
-	})
-
-	mux.HandleFunc("/mcp/call", func(w http.ResponseWriter, r *http.Request) {
-		var req toolCallReq
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-			http.Error(w, "invalid json", http.StatusBadRequest)
-			return
-		}
-		d := policy.EvaluateToolCall(cfg, req.ToolName, req.Args)
-		_ = logger.Emit("mcp_tool_call", req.ServerID+":"+req.ToolName, d)
-		writeDecision(w, d)
-	})
-
-	mux.HandleFunc("/a2ui/validate", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-		if err != nil {
-			http.Error(w, "read error", http.StatusBadRequest)
-			return
-		}
-		d := a2ui.ValidatePayload(body, catalog)
-		_ = logger.Emit("a2ui_validate", "a2ui_surface", d)
-		writeDecision(w, d)
-	})
-
-	fmt.Printf("mcp-guard listening on %s\n", *addr)
-	log.Fatal(http.ListenAndServe(*addr, mux))
-}
-
-func writeDecision(w http.ResponseWriter, d policy.Decision) {
-	w.Header().Set("Content-Type", "application/json")
-	if !d.Allowed {
-		w.WriteHeader(http.StatusForbidden)
+	cfg.AllowedTools, cfg.DeniedTools = allowTools, denyTools
+	if len(allowPaths) > 0 {
+		cfg.AllowedPathPrefixes = allowPaths
 	}
-	_ = json.NewEncoder(w).Encode(d)
+	if *resolveDNS {
+		cfg.Resolver = func(host string) ([]netip.Addr, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
+	}
+
+	pins := policy.NewPinStore()
+	if *pinPath != "" {
+		var err error
+		if pins, err = policy.OpenPinStore(*pinPath); err != nil {
+			log.Fatalf("load pins: %v", err)
+		}
+	}
+
+	token := os.Getenv("MCP_GUARD_ADMIN_TOKEN")
+	switch {
+	case token == "":
+		log.Print("MCP_GUARD_ADMIN_TOKEN not set: /mcp/approve is disabled")
+	case len(token) < 16:
+		log.Fatal("MCP_GUARD_ADMIN_TOKEN must be at least 16 characters")
+	}
+
+	srv := &http.Server{
+		Addr: *addr,
+		Handler: server.Handler(server.Options{
+			Policy:        cfg,
+			Pins:          pins,
+			Catalog:       a2ui.DefaultCatalog(),
+			Logger:        audit.NewLogger(logWriter),
+			AdminToken:    token,
+			RequirePinned: *requirePinned,
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	log.Printf("mcp-guard listening on %s", *addr)
+	log.Fatal(srv.ListenAndServe())
 }

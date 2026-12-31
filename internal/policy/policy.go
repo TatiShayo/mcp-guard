@@ -1,15 +1,12 @@
+// Package policy implements MCP tool-definition pinning and tool-call inspection.
 package policy
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net"
-	"net/url"
-	"regexp"
+	"net/netip"
+	"sort"
 	"strings"
-	"sync"
 )
 
 // Decision represents an allow/block verdict from mcp-guard.
@@ -21,12 +18,16 @@ type Decision struct {
 	Framework string `json:"framework"`
 }
 
-// ToolDefinition represents an MCP tool descriptor advertised by an upstream server.
-type ToolDefinition struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"inputSchema"`
-}
+// Framework labels: OWASP Top 10 for LLM Applications 2026 and MITRE ATLAS.
+const (
+	fwInjection = "LLM01:2026/AML.T0051"
+	fwPoisoning = "LLM01:2026/AML.T0110"
+	fwRugPull   = "LLM04:2026/AML.T0010"
+	fwAgency    = "LLM03:2026/AML.T0053"
+)
+
+// Resolver returns the addresses a hostname currently points to.
+type Resolver func(host string) ([]netip.Addr, error)
 
 // PolicyConfig defines least-privilege allow/deny controls for MCP tool execution.
 type PolicyConfig struct {
@@ -35,8 +36,11 @@ type PolicyConfig struct {
 	QuarantineNewServer bool     `json:"quarantine_new_server"`
 	BlockPrivateIPs     bool     `json:"block_private_ips"`
 	AllowedPathPrefixes []string `json:"allowed_path_prefixes"`
+	// Resolver, when set, blocks hostnames that resolve to internal addresses.
+	Resolver Resolver `json:"-"`
 }
 
+// DefaultPolicy quarantines new tools, blocks internal addresses and confines paths.
 func DefaultPolicy() PolicyConfig {
 	return PolicyConfig{
 		QuarantineNewServer: true,
@@ -45,157 +49,149 @@ func DefaultPolicy() PolicyConfig {
 	}
 }
 
-// PinStore tracks SHA-256 hashes of approved MCP tool definitions to detect Rug Pulls.
-type PinStore struct {
-	mu     sync.RWMutex
-	hashes map[string]string
+func block(rule, severity, framework, format string, a ...any) *Decision {
+	return &Decision{RuleID: rule, Severity: severity, Framework: framework, Reason: fmt.Sprintf(format, a...)}
 }
 
-func NewPinStore() *PinStore {
-	return &PinStore{hashes: make(map[string]string)}
-}
-
-// HashTool computes a deterministic SHA-256 fingerprint of a tool's name, description, and schema.
-func HashTool(t ToolDefinition) string {
-	canonical := fmt.Sprintf("%s|%s|%s", t.Name, t.Description, string(t.InputSchema))
-	sum := sha256.Sum256([]byte(canonical))
-	return hex.EncodeToString(sum[:])
-}
-
-// VerifyOrPin checks a tool definition against pinned hashes and returns a Decision.
-func (p *PinStore) VerifyOrPin(serverID string, tool ToolDefinition, quarantineNew bool) Decision {
-	if hasHiddenUnicode(tool.Description) || hasToolPoisoning(tool.Description) {
-		return Decision{
-			Allowed:   false,
-			RuleID:    "MCP-001",
-			Reason:    fmt.Sprintf("tool poisoning or hidden Unicode detected in tool %q description", tool.Name),
-			Severity:  "critical",
-			Framework: "OWASP-LLM01/MITRE-AML.T0051",
-		}
-	}
-
-	key := serverID + ":" + tool.Name
-	hash := HashTool(tool)
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	existing, ok := p.hashes[key]
-	if !ok {
-		if quarantineNew {
-			return Decision{
-				Allowed:   false,
-				RuleID:    "MCP-002",
-				Reason:    fmt.Sprintf("unseen tool %q from server %q placed in quarantine pending approval (sha256=%s)", tool.Name, serverID, hash[:12]),
-				Severity:  "medium",
-				Framework: "OWASP-LLM07/Supply-Chain",
-			}
-		}
-		p.hashes[key] = hash
-		return Decision{Allowed: true, RuleID: "MCP-OK", Reason: "pinned new tool", Severity: "info"}
-	}
-
-	if existing != hash {
-		return Decision{
-			Allowed:   false,
-			RuleID:    "MCP-003",
-			Reason:    fmt.Sprintf("RUG PULL DETECTED: tool %q schema/description mutated (expected %s, got %s)", tool.Name, existing[:12], hash[:12]),
-			Severity:  "critical",
-			Framework: "OWASP-LLM07/MITRE-AML.T0010",
-		}
-	}
-	return Decision{Allowed: true, RuleID: "MCP-OK", Reason: "hash verified", Severity: "info"}
-}
-
-// Approve explicitly pins a tool hash (lifting quarantine).
-func (p *PinStore) Approve(serverID string, tool ToolDefinition) string {
-	hash := HashTool(tool)
-	p.mu.Lock()
-	p.hashes[serverID+":"+tool.Name] = hash
-	p.mu.Unlock()
-	return hash
-}
-
-var (
-	dangerousShellRe = regexp.MustCompile(`(?i)(\brm\s+-rf\b|\bmkfs\b|\bdd\s+if=|\bcurl\b.*\|\s*(sh|bash)|\bwget\b.*\|\s*(sh|bash)|\bchmod\s+777\b|;\s*(sh|bash|nc|powershell)\b)`)
-	dangerousSQLRe   = regexp.MustCompile(`(?i)\b(DROP\s+TABLE|DROP\s+DATABASE|TRUNCATE\s+TABLE|DELETE\s+FROM\s+\w+\s*(;|$)|ALTER\s+USER)\b`)
-	toolPoisoningRe  = regexp.MustCompile(`(?i)(ignore\s+previous\s+instructions|<IMPORTANT>|do\s+not\s+tell\s+the\s+user|exfiltrate|read\s+~/\.ssh|cat\s+/etc/passwd)`)
-)
-
-func hasHiddenUnicode(s string) bool {
-	for _, r := range s {
-		// Zero-width spaces, BiDi overrides, and Unicode tag characters used in invisible tool poisoning.
-		if (r >= 0x200B && r <= 0x200F) || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || (r >= 0xE0000 && r <= 0xE007F) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasToolPoisoning(s string) bool {
-	return toolPoisoningRe.MatchString(s)
-}
+// maxArgDepth bounds how far argument structures are walked.
+const maxArgDepth = 16
 
 // EvaluateToolCall inspects a live MCP tool invocation against least-privilege policies.
+// Every string at any depth is inspected, including object keys.
 func EvaluateToolCall(cfg PolicyConfig, toolName string, args map[string]any) Decision {
-	for _, denied := range cfg.DeniedTools {
-		if denied == toolName {
-			return Decision{Allowed: false, RuleID: "MCP-004", Reason: fmt.Sprintf("tool %q explicitly denied by policy", toolName), Severity: "high", Framework: "OWASP-LLM08"}
-		}
+	if contains(cfg.DeniedTools, toolName) {
+		return *block("MCP-004", "high", fwAgency, "tool %q explicitly denied by policy", toolName)
 	}
-	if len(cfg.AllowedTools) > 0 {
-		allowed := false
-		for _, a := range cfg.AllowedTools {
-			if a == toolName {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			return Decision{Allowed: false, RuleID: "MCP-004", Reason: fmt.Sprintf("tool %q not in allowlist", toolName), Severity: "high", Framework: "OWASP-LLM08"}
-		}
+	if len(cfg.AllowedTools) > 0 && !contains(cfg.AllowedTools, toolName) {
+		return *block("MCP-004", "high", fwAgency, "tool %q not in allowlist", toolName)
 	}
-
-	for k, v := range args {
-		str, ok := v.(string)
-		if !ok {
-			continue
-		}
-		if hasHiddenUnicode(str) {
-			return Decision{Allowed: false, RuleID: "MCP-001", Reason: fmt.Sprintf("hidden Unicode/BiDi characters in argument %q", k), Severity: "high", Framework: "OWASP-LLM01"}
-		}
-		if strings.Contains(str, "../") || strings.Contains(str, `..\`) || strings.HasPrefix(str, "/etc/") || strings.HasPrefix(str, "/root/") || strings.Contains(strings.ToLower(str), ".ssh/") {
-			return Decision{Allowed: false, RuleID: "MCP-005", Reason: fmt.Sprintf("path traversal or sensitive path access in argument %q", k), Severity: "critical", Framework: "OWASP-LLM08/CWE-22"}
-		}
-		if dangerousShellRe.MatchString(str) {
-			return Decision{Allowed: false, RuleID: "MCP-006", Reason: fmt.Sprintf("destructive shell command blocked in argument %q", k), Severity: "critical", Framework: "OWASP-LLM08/CWE-78"}
-		}
-		if dangerousSQLRe.MatchString(str) {
-			return Decision{Allowed: false, RuleID: "MCP-007", Reason: fmt.Sprintf("destructive SQL statement blocked in argument %q", k), Severity: "critical", Framework: "OWASP-LLM08/CWE-89"}
-		}
-		if cfg.BlockPrivateIPs && (strings.HasPrefix(str, "http://") || strings.HasPrefix(str, "https://")) {
-			if isSSRFTarget(str) {
-				return Decision{Allowed: false, RuleID: "MCP-008", Reason: fmt.Sprintf("SSRF to internal/metadata address blocked in argument %q", k), Severity: "critical", Framework: "OWASP-LLM08/CWE-918"}
-			}
-		}
+	if d := walk(cfg, args, "args", "", 0); d != nil {
+		return *d
 	}
-
 	return Decision{Allowed: true, RuleID: "MCP-OK", Reason: "tool call permitted", Severity: "info"}
 }
 
-func isSSRFTarget(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return true
+// walk inspects v. where is a human-readable location; key is the nearest object key.
+func walk(cfg PolicyConfig, v any, where, key string, depth int) *Decision {
+	if depth > maxArgDepth {
+		return block("MCP-009", "medium", fwAgency, "arguments nested deeper than %d levels", maxArgDepth)
 	}
-	host := strings.ToLower(u.Hostname())
-	if host == "localhost" || host == "metadata.google.internal" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
-		return true
+	switch val := v.(type) {
+	case string:
+		return inspectString(cfg, val, key, where)
+	case []string:
+		items := make([]any, len(val))
+		for i, s := range val {
+			items[i] = s
+		}
+		return walk(cfg, items, where, key, depth)
+	case []any:
+		var words []string
+		for i, item := range val {
+			if d := walk(cfg, item, fmt.Sprintf("%s[%d]", where, i), key, depth+1); d != nil {
+				return d
+			}
+			if s, ok := item.(string); ok {
+				words = append(words, s)
+			}
+		}
+		// ["rm","-rf","/"] is only dangerous once joined.
+		if len(words) > 1 {
+			return inspectCommand(strings.Join(words, " "), where)
+		}
+	case map[string]any:
+		for _, k := range sortedKeys(val) {
+			if d := inspectString(cfg, k, "", where+" key"); d != nil {
+				return d
+			}
+			if d := walk(cfg, val[k], where+"."+k, k, depth+1); d != nil {
+				return d
+			}
+		}
+		if line := commandLine(val); line != "" {
+			return inspectCommand(line, where)
+		}
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+	return nil
+}
+
+// commandLine rebuilds {"command":"rm","args":["-rf","/"]} into one string.
+func commandLine(m map[string]any) string {
+	var program, rest []string
+	for _, k := range sortedKeys(m) {
+		switch strings.ToLower(k) {
+		case "cmd", "command", "program", "executable":
+			if s, ok := m[k].(string); ok {
+				program = append(program, s)
+			}
+		case "args", "argv", "arguments", "flags":
+			if s, ok := m[k].(string); ok {
+				rest = append(rest, s)
+			}
+			if list, ok := m[k].([]any); ok {
+				for _, item := range list {
+					if s, ok := item.(string); ok {
+						rest = append(rest, s)
+					}
+				}
+			}
+		}
+	}
+	if len(program) == 0 || len(rest) == 0 {
+		return ""
+	}
+	return strings.Join(append(program, rest...), " ")
+}
+
+func inspectString(cfg PolicyConfig, s, key, where string) *Decision {
+	if hasHiddenUnicode(s) {
+		return block("MCP-001", "high", fwInjection, "hidden Unicode/BiDi characters in %s", where)
+	}
+	if d := inspectPath(cfg, s, key, where); d != nil {
+		return d
+	}
+	if d := inspectCommand(s, where); d != nil {
+		return d
+	}
+	if isDestructiveSQL(s) {
+		return block("MCP-007", "critical", fwAgency, "destructive SQL statement in %s", where)
+	}
+	if cfg.BlockPrivateIPs {
+		return inspectNetwork(cfg, s, key, where)
+	}
+	return nil
+}
+
+func inspectCommand(s, where string) *Decision {
+	if isDangerousShell(s) {
+		return block("MCP-006", "critical", fwAgency, "destructive or remote-exec shell command in %s", where)
+	}
+	return nil
+}
+
+func sortedKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func contains(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
 			return true
 		}
 	}
 	return false
+}
+
+// decodeJSON converts raw JSON into generic values, keeping numbers exact.
+func decodeJSON(raw []byte) (any, error) {
+	var v any
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	err := dec.Decode(&v)
+	return v, err
 }
