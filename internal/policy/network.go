@@ -15,7 +15,7 @@ var (
 	embeddedURLRe = regexp.MustCompile("(?i)\\b[a-z][a-z0-9+.\\-]*://[^\\s\"'<>`|;]+")
 	looseSchemeRe = regexp.MustCompile(`(?i)^(https?|wss?|ftp):/*`)
 	// Key patterns run on keyName, so targetUrl and base_url look alike.
-	urlKeyRe   = regexp.MustCompile(`^(url|uri|endpoint|host|hostname|href|link|webhook|callback|target|address|baseurl|server)(s|es)?$|[_-](url|uri|host|hostname|endpoint|href|link|webhook|callback|address|server)s?$`)
+	urlKeyRe   = regexp.MustCompile(`^(url|uri|endpoint|host|hostname|href|link|webhook|callback|target|address|baseurl|server)(s|es)?$|[_-](url|uri|host|hostname|endpoint|href|link|webhook|callback|server)s?$|(^|[_-])(ip|host|server|webhook|callback|endpoint|target)[_-]address(es)?$`)
 	hostKeyRe  = regexp.MustCompile(`(^|[_-])(url|uri|host|hostname|endpoint)s?$`)
 	cmdKeyRe   = regexp.MustCompile(`(?i)^(cmd|command|script|shell|args|argv|arguments|exec|program)$`)
 	camelRe    = regexp.MustCompile(`([a-z0-9])([A-Z])`)

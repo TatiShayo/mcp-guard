@@ -71,6 +71,8 @@ func TestOrdinaryArgumentsStillPass(t *testing.T) {
 		{"targetUrl": "https://example.com/"},
 		{"apiEndpoint": "https://api.example.com/v1"},
 		{"cmd": "echo hello | grep hello"},
+		{"email_address": "alice@corp.local"},
+		{"shipping_address": "221"},
 		{"destination": "Nairobi"},
 		{"path": "./notes/to do.md"},
 		{"source": "web"},
