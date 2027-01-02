@@ -97,10 +97,10 @@ func inspectNetwork(cfg PolicyConfig, s, key, where string) *Decision {
 			return ssrf()
 		}
 	}
-	// {"url":"127.0.0.1/admin"}: a client will add the scheme itself.
+	// {"url":"127.0.0.1/admin"} or {"webhook":"internal.corp"}: a client will add the scheme itself.
 	if len(urls) == 0 && urlKey && bare != "" && !strings.ContainsAny(bare, " \t\r\n") {
 		host := schemelessHost(bare)
-		if isInternalHost(host) || (hostKeyRe.MatchString(name) && resolvesInternal(cfg, host)) {
+		if isInternalHost(host) || resolvesInternal(cfg, host) {
 			return ssrf()
 		}
 	}
