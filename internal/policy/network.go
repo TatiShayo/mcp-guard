@@ -15,11 +15,12 @@ var (
 	embeddedURLRe = regexp.MustCompile("(?i)\\b[a-z][a-z0-9+.\\-]*://[^\\s\"'<>`|;]+")
 	looseSchemeRe = regexp.MustCompile(`(?i)^(https?|wss?|ftp):/*`)
 	// Key patterns run on keyName, so targetUrl and base_url look alike.
-	urlKeyRe   = regexp.MustCompile(`^(url|uri|endpoint|host|hostname|href|link|webhook|callback|target|address|baseurl|server)(s|es)?$|[_-](url|uri|host|hostname|endpoint|href|link|webhook|callback|address|server)s?$`)
-	hostKeyRe  = regexp.MustCompile(`(^|[_-])(url|uri|host|hostname|endpoint)s?$`)
-	cmdKeyRe   = regexp.MustCompile(`(?i)^(cmd|command|script|shell|args|argv|arguments|exec|program)$`)
-	camelRe    = regexp.MustCompile(`([a-z0-9])([A-Z])`)
-	metadataRe = regexp.MustCompile(`(?i)\b(169\.254\.169\.254|100\.100\.100\.200|metadata\.google\.internal)\b`)
+	urlKeyRe            = regexp.MustCompile(`^(url|uri|endpoint|host|hostname|href|link|webhook|callback|target|address|baseurl|server)(s|es)?$|[_-](url|uri|host|hostname|endpoint|href|link|webhook|callback|address|server)s?$`)
+	nonNetworkAddressRe = regexp.MustCompile(`(^|[_-])(email|shipping|billing|postal|street|delivery|home)[_-]address(es)?$`)
+	hostKeyRe           = regexp.MustCompile(`(^|[_-])(url|uri|host|hostname|endpoint)s?$`)
+	cmdKeyRe            = regexp.MustCompile(`(?i)^(cmd|command|script|shell|args|argv|arguments|exec|program)$`)
+	camelRe             = regexp.MustCompile(`([a-z0-9])([A-Z])`)
+	metadataRe          = regexp.MustCompile(`(?i)\b(169\.254\.169\.254|100\.100\.100\.200|metadata\.google\.internal)\b`)
 )
 
 // keyName turns camelCase keys into lower snake_case.
@@ -71,7 +72,7 @@ func inspectNetwork(cfg PolicyConfig, s, key, where string) *Decision {
 	trimmed := strings.TrimSpace(s)
 	bare := strings.Trim(trimmed, "\"'`<>")
 	name := keyName(key)
-	urlKey := urlKeyRe.MatchString(name)
+	urlKey := urlKeyRe.MatchString(name) && !nonNetworkAddressRe.MatchString(name)
 	urls := urlCandidates(trimmed)
 	// URL parsers drop tabs and newlines, so read the value that way too.
 	if compact := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(bare); urlKey && compact != bare && wholeURL(compact) {
