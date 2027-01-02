@@ -22,3 +22,35 @@ jobs:
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -race ./...
+      - name: Benchmarks and Fuzz Smoke
+        if: matrix.go == 'stable'
+        shell: bash
+        run: |
+          POLICY_OUT=$(go test -v -run TestPolicyEvaluationMetrics ./internal/policy)
+          echo "$POLICY_OUT"
+          A2UI_OUT=$(go test -v -run TestA2UIEvaluationMetrics ./internal/a2ui)
+          echo "$A2UI_OUT"
+          BENCH_OUT=$(go test -run='^$' -bench=. -benchmem -benchtime=500ms ./...)
+          echo "$BENCH_OUT"
+          go test -run='^$' -fuzz=FuzzEvaluateToolCall -fuzztime=3s ./internal/policy
+          go test -run='^$' -fuzz=FuzzValidatePayload -fuzztime=3s ./internal/a2ui
+          {
+            echo "## mcp-guard Benchmark & Evaluation Summary"
+            echo ""
+            echo "### Policy & A2UI Detection Metrics (OWASP MCP / A2UI)"
+            echo "| Suite | Recall | Benign FPR | p50 (µs) | p95 (µs) | p99 (µs) | Throughput (ops/sec) |"
+            echo "|---|---|---|---|---|---|---|"
+            echo "$POLICY_OUT" | grep -E '^MCP_POLICY_EVAL\|' | awk -F'|' '{
+              for (i=2; i<=NF; i++) { split($i, kv, "="); m[kv[1]] = kv[2] }
+              printf "| Policy (SSRF/Path/Shell/SQL) | %s (%s/%d) | %s (%s/%d) | %s | %s | %s | %s |\n", m["recall"], m["tp"], m["tp"]+m["fn"], m["fpr"], m["fp"], m["fp"]+m["tn"], m["p50_us"], m["p95_us"], m["p99_us"], m["ops_sec"]
+            }'
+            echo "$A2UI_OUT" | grep -E '^MCP_A2UI_EVAL\|' | awk -F'|' '{
+              for (i=2; i<=NF; i++) { split($i, kv, "="); m[kv[1]] = kv[2] }
+              printf "| A2UI Catalog & XSS | %s (%s/%d) | %s (%s/%d) | %s | %s | %s | %s |\n", m["recall"], m["tp"], m["tp"]+m["fn"], m["fpr"], m["fp"], m["fp"]+m["tn"], m["p50_us"], m["p95_us"], m["p99_us"], m["ops_sec"]
+            }'
+            echo ""
+            echo "### Go Microbenchmarks (\`go test -bench=. -benchmem\`)"
+            echo '```text'
+            echo "$BENCH_OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

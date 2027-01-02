@@ -6,6 +6,7 @@ import (
 	"html"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/TatiShayo/mcp-guard/internal/policy"
 	"github.com/TatiShayo/mcp-guard/internal/strictjson"
@@ -56,7 +57,7 @@ var (
 
 var (
 	activeHTMLRe = regexp.MustCompile(`(?i)<\s*/?\s*(script|iframe|object|embed|svg|math|meta|base|link|style|form)\b|<[^>]*[\s/"']on[a-z]+\s*=|\bon(error|load|click|mouseover|focus|toggle|animationstart)\s*=`)
-	scriptURLRe  = regexp.MustCompile(`(?i)(^(javascript|vbscript):)|([("'=\[<](javascript|vbscript):)|(\b(javascript|vbscript):[^\s])|(data:text/html)`)
+	scriptURLRe  = regexp.MustCompile(`(?i)(^(javascript|vbscript)\s*:)|([("'=\[<](javascript|vbscript)\s*:)|(\b(javascript|vbscript)\s*:[^\s])|(data\s*:\s*(text/html|image/svg\+xml|application/xhtml\+xml))`)
 )
 
 type violation struct{ rule, severity, framework, reason string }
@@ -227,6 +228,9 @@ func hasExecutableContent(v any) bool {
 }
 
 func isExecutable(s string) bool {
+	if hasHiddenUnicode(s) {
+		return true
+	}
 	// Renderers decode entities and ignore control characters inside URLs.
 	decoded := html.UnescapeString(s)
 	if activeHTMLRe.MatchString(decoded) {
@@ -239,4 +243,17 @@ func isExecutable(s string) bool {
 		return r
 	}, decoded)
 	return scriptURLRe.MatchString(strings.TrimSpace(compact))
+}
+
+func hasHiddenUnicode(s string) bool {
+	for _, r := range s {
+		switch {
+		case r >= 0x0600 && r <= 0x0605, r == 0x06DD, r == 0x070F, r == 0x0890, r == 0x0891, r == 0x08E2, r == 0x110BD, r == 0x110CD:
+		case unicode.Is(unicode.Cf, r), r >= 0xE0000 && r <= 0xE0FFF, r >= 0x180B && r <= 0x180F, r >= 0xFFF0 && r <= 0xFFF8:
+			return true
+		case r == 0x034F, r == 0x115F, r == 0x1160, r == 0x17B4, r == 0x17B5, r == 0x2065, r == 0x3164, r == 0xFFA0:
+			return true
+		}
+	}
+	return false
 }

@@ -95,9 +95,15 @@ func walk(cfg PolicyConfig, v any, where, key string, depth int) *Decision {
 				words = append(words, s)
 			}
 		}
-		// ["rm","-rf","/"] is only dangerous once joined.
+		// ["rm","-rf","/"] or ["DROP","TABLE","users"] are only dangerous once joined.
 		if len(words) > 1 {
-			return inspectCommand(strings.Join(words, " "), where)
+			joined := strings.Join(words, " ")
+			if d := inspectCommand(joined, where); d != nil {
+				return d
+			}
+			if isDestructiveSQL(joined) {
+				return block("MCP-007", "critical", fwAgency, "destructive SQL statement in %s", where)
+			}
 		}
 	case map[string]any:
 		for _, k := range sortedKeys(val) {
